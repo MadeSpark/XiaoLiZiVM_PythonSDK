@@ -20,3 +20,10 @@ EXPORTS
     XLZ_Bridge_ResetTempStrings=_XLZ_Bridge_ResetTempStrings@0
     XLZ_Bridge_UploadGroupImage=_XLZ_Bridge_UploadGroupImage@28
     XLZ_Bridge_SetAsync=_XLZ_Bridge_SetAsync@4
+    ; --- v2 diagnostics / validation (protocol 0x00020000) ---
+    XLZ_Bridge_GetVersion=_XLZ_Bridge_GetVersion@0
+    XLZ_Bridge_GetLastErrorCode=_XLZ_Bridge_GetLastErrorCode@0
+    XLZ_Bridge_GetLastErrorText=_XLZ_Bridge_GetLastErrorText@0
+    XLZ_Bridge_SetDebug=_XLZ_Bridge_SetDebug@4
+    XLZ_Bridge_HasApi=_XLZ_Bridge_HasApi@4
+    XLZ_Bridge_ValidateCall=_XLZ_Bridge_ValidateCall@8

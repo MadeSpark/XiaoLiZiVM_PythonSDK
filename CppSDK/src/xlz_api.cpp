@@ -173,10 +173,18 @@ namespace xlz
 	static uint64_t CallStdCallRaw(uintptr_t address, const uint32_t* args, size_t argCount)
 	{
 		// x86 stdcall: 逐个push参数（逆序），call后由callee清栈；返回值在EAX/EDX
+		// 注意：esi 属于被调用者保存寄存器，这里必须自行保存/恢复，否则会破坏
+		//       宿主调用方（例如 E 语言编译出的循环体）的寄存器状态。
 		uint32_t lo = 0;
 		uint32_t hi = 0;
+		if (address == 0)
+		{
+			return 0;
+		}
 		__asm
 		{
+			push esi
+			push edi
 			mov ecx, argCount
 			mov esi, args
 			test ecx, ecx
@@ -192,6 +200,8 @@ namespace xlz
 			call eax
 			mov lo, eax
 			mov hi, edx
+			pop edi
+			pop esi
 		}
 		return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
 	}

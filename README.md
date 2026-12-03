@@ -410,6 +410,37 @@ python PythonSDK/tools/pack_payload.py \
     output/MyPlugin.dll
 ```
 
+### 老插件 DLL 不重打包也能修（一键修复）
+
+插件源码不在手上也能修。每个插件 DLL 都是「C++ 空壳 + payload zip + 32 字节 footer」，
+而插件加载的就是**它自己体内那份空壳**（`Bridge(ctx["dll_path"])`）——
+所以“替换一个共享 DLL”是不成立的，必须逐个插件 DLL 换。
+
+把插件 DLL 拖到 `PythonSDK/tools/一键修复插件DLL.bat` 上即可，它一次做完两件事：
+
+| 换什么 | 为什么必须换 |
+|---|---|
+| C++ 空壳 | 跨 stdcall 的寄存器保存、空地址保护、SEH 捕获都在空壳里（D2） |
+| payload 的 `xlz_sdk.py` | 参数宽度推导在 Python 侧；老版把所有 `int` 当 `i64`，4 字节形参会踩坏栈（D1） |
+
+```bash
+# 推荐：DLL（或整个插件目录）直接拖到 一键修复插件DLL.bat 上
+python PythonSDK/tools/upgrade_plugin_dll.py 我的插件.dll               # 原地升级，自动备份 .bak
+python PythonSDK/tools/upgrade_plugin_dll.py 我的插件.dll --list        # 只看 payload 内容
+python PythonSDK/tools/upgrade_plugin_dll.py 我的插件.dll --out 新.dll  # 另存
+python PythonSDK/tools/upgrade_plugin_dll.py 我的插件.dll --no-python   # 只换空壳
+```
+
+`tools/` 与 `template/` 需同层（默认从 `template/` 取新版 `xlz_sdk.py`）。工具被单独挪走时用
+`--sdk 新版xlz_sdk.py --shell 新空壳.dll` 显式指定；找不到会打中文提示，不会抛 traceback。
+
+写盘前逐项校验 footer 魔数、payload 区间、zip 完整性、新空壳的 v2 导出，任何一项不对就报错退出；
+框架还开着、DLL 被占用时直接提示先关框架。原地模式先备份，失败不破坏原文件。
+
+> **只换空壳**（`reshell_plugin_dll.py`，payload 逐字节保留）适合“payload 里本来就是新版
+> `xlz_sdk.py`”的场景 —— 它能修掉零参数接口的崩溃，修不掉 4/8 字节宽度错位。
+> 那个脚本仍然保留：`reshell_plugin_dll.py 我的插件.dll [--out 新.dll] [--shell 别的空壳.dll] [--list]`。
+
 ---
 
 ## 重新编译 C++ 产物（改了 `plugin.cpp` 或 `CppSDK` 后必做）
@@ -423,13 +454,27 @@ python PythonSDK/tools/pack_payload.py \
 双击根目录的 `rebuild.bat`（脚本在 `tools/rebuild_all.py`）：
 
 ```bat
-rebuild.bat                :: 完整重建：编 2 个 DLL + 部署 main\corn\ + 重打 4 个 Demo 成品 + 校验导出表 + 组装 Releases\
-rebuild.bat --skip-build   :: 跳过 MSBuild，只做部署 + 打包 + 校验 + 组装成品区
-rebuild.bat --releases-only :: 只按当前 DLL 重新组装 Releases\ 成品区（不编译、不部署、不重打 Demo）
-rebuild.bat --dry-run      :: 只打印计划，不写任何文件
-rebuild.bat --no-deploy    :: 不往 main\corn\ 拷 xlz_pyruntime.dll
-rebuild.bat --no-releases  :: 重建但不动 Releases\ 成品区
+:: 完整重建：编 2 个 DLL + 部署 main\corn\ + 重打 4 个 Demo 成品 + 校验导出表 + 组装 Releases\
+rebuild.bat
+
+:: 跳过 MSBuild，只做部署 + 打包 + 校验 + 组装成品区
+rebuild.bat --skip-build
+
+:: 只按当前 DLL 重新组装 Releases\ 成品区（不编译、不部署、不重打 Demo）
+rebuild.bat --releases-only
+
+:: 只打印计划，不写任何文件
+rebuild.bat --dry-run
+
+:: 不往 main\corn\ 拷 xlz_pyruntime.dll / 重建但不动 Releases\ 成品区
+rebuild.bat --no-deploy
+rebuild.bat --no-releases
 ```
+
+> `PythonSDK/exports.def` 里**只能写 ASCII 注释**。实测：在 v2 导出块前写一行中文注释，
+> 链接器会**静默吞掉紧随其后的那一条导出**（当时丢的是 `XLZ_Bridge_GetVersion`，
+> 少了个 `XLZ_Bridge_GetVersion` 别名，但 `GetProcAddress` 因为 stdcall 修饰名回退仍能取到，
+> 所以只有导出表核对能抓住它）。改 `.def` 后务必跑一次 `rebuild.bat` 让导出核对过一遍。
 
 脚本会自动用 `vswhere` 定位 MSBuild；编译完成后按 `exports.def` **逐条核对 PE 导出表**，
 少一个就报错退出（能直接抓住"源码改了但没编进去"这类问题），**并且不会再组装 `Releases\`** ——
@@ -477,6 +522,32 @@ rebuild.bat --no-releases  :: 重建但不动 Releases\ 成品区
 | `mute_all(my_uin, group_uin, enabled)` | 全员禁言 |
 
 完整参数说明见 [CppSDK/README.md](CppSDK/README.md)。
+
+### 诊断与校验接口（协议 v2，外壳 0x00020000）
+
+| 方法 | 说明 |
+|---|---|
+| `bridge.protocol` | 外壳协议主版本号（`1` = 老外壳，`2` = 支持错误码/校验；取不到 `XLZ_Bridge_GetVersion` 时按 1 处理） |
+| `bridge.set_debug(True)` | 打开外壳的 `debug.log`：每次调用记录 API 名、参数宽度、地址、耗时、异常码 |
+| `bridge.has_api(name)` | 该 API 在当前框架里有没有解析到地址（不执行） |
+| `bridge.validate_call(name, args)` | 只校验参数个数/宽度，**不执行、不抛异常**，通过返回 `None`，不通过返回错误文本 |
+| `bridge.last_error()` | 解释上一次失败：错误码 + 文本（成功时返回 `None`） |
+
+错误码（`XLZApiError.code` / `HasApi` 无地址等）：
+
+| 码 | 含义 |
+|---|---|
+| 0 | 成功 |
+| 1 | 该 API 在 apidata 里没有地址（框架版本不支持） |
+| 2 | 参数个数不符（声明 3 个给了 4 个） |
+| 3 | 参数宽度不符（该传 4 字节却传了 8 字节） |
+| 4 | 参数标记无法解析 |
+| 5 | 宿主 API 抛了 SEH 异常（`access violation` 等，异常码见日志） |
+| 6 | 外壳内部错误（缓冲区/分配失败） |
+| 7 | 入参非法（空 API 名 / 空指针等） |
+
+> **参数宽度现在会被强制校验**：宽度或个数对不上直接抛 `XLZApiError`，
+> 不会再像早期版本那样把栈压歪、最后以 `access violation reading 0x00000000` 的形式炸在别处。
 
 ---
 
@@ -754,6 +825,48 @@ def on_uninstall() -> int:
 可以。本版本起桥接层已线程安全，`api.*` 可在任意线程调用；但请勿跨线程共享未加锁的可变 Python 状态。
 
 ---
+
+## 修复记录：`access violation reading 0x00000000`（协议 v2）
+
+现场：`XLZ_Python_GroupManager` 在 12 小时里稳定每 60 秒报两次
+`桥接调用「调用指定OneBot接口」失败: exception: access violation reading 0x00000000`
+（`取框架QQ` 同症状，比例 2:1），**一次成功都没有**。
+
+这类报错有个要命的性质：`reading 0x00000000` 既可能是「往空指针读」，也可能是「EIP 跳到 0」，
+ctypes 一律翻译成同一句话 —— 光看日志无法区分。所以这一版不是猜，而是把能确定的东西全改成确定的：
+
+| # | 缺陷 | 后果 | 处理 |
+|---|---|---|---|
+| D1 | `_pack` 把**所有** Python `int` 当 `i64` 压栈 | 易语言声明 4 字节（`整数型`）的形参被塞进 8 字节 → ESP 错位，返回后炸在别处 | 按 `类模块_corn.txt` 逐参数推导宽度，38 个 API / 117 个参数全部落表（`gen_signatures.py` 生成） |
+| D2 | `CallStdCallRaw` 不保存 `esi`/`edi`，不挡空地址，不接 SEH | 宿主函数返回后寄存器被改 → 上层用坏指针；宿主异常直接把进程掀翻 | asm 段保存/恢复寄存器；地址为 0 直接返回并置错误码；`__try/__except` 把 SEH 转成错误码 + 异常地址 |
+| D3 | 无错误通道 | 只能看到 ctypes 那句 `access violation`，`empty response` 也不知从哪来 | `thread_local` 错误码/错误文本 + `XLZ_Bridge_GetLastErrorCode/Text`，Python 侧 `XLZApiError.code` |
+| D4 | 参数个数/宽度不校验 | 少传多传都静默压栈，栈歪了才发现 | `_pack` 严格校验，不符直接抛 `XLZApiError`（code 2/3）；`validate_call` 提供不抛异常的预检 |
+| D5 | 字符串用 `|`/`:` 分隔 | 文本里含 `|` 或 `:` 就错位（群名、QQ 昵称里很常见） | v2 线格式 `s<字节数>:内容`；v1 `s:abc` 与 `s:3:abc` 继续兼容（老插件 DLL 不重打包也能跑） |
+| D6 | `stoul/stoll` 失败抛异常 + 未知标记静默丢弃 | 参数悄悄少一个 | 全部走返回值 + 错误码，未知标记直接报错 |
+| D7 | 权限映射表里 `调用指定OneBot接口` 写错字 | 权限申请落空 | 修正键名 |
+| D8 | 无协议协商 | 新 `xlz_sdk.py` 配老外壳时行为不可预期 | `XLZ_Bridge_GetVersion` 握手，`Bridge.protocol` 为 1 时退回 v1 行为 |
+
+### 验证过的东西
+
+- `rebuild_all.py` 导出表核对：空壳 25/25、运行时 3/3、**4 个 Demo 成品各 25/25**（成品里嵌的确实是新空壳）。
+- `test_bridge_offline.py` 全绿：38 个包装函数的宽度推导、`撤回消息_群聊` 的 `i64×3 + i32`、含 `|`/`:` 的文本、v1 兼容、错误码 1（无地址）逐条断言。
+- 换壳工具与 `pack_payload.py` 产物**逐字节一致**（同 payload 打两次hash 相同），证明"不重打包地换空壳"是安全的。
+- `test_upgrade_plugin_dll.py` 全绿：造一个“老 payload + 老壳”的假插件 → 一键修复后
+  `xlz_sdk.py` 换成新版、`plugin_main.py` 逐字节未动、升级后 DLL 能加载且 `XLZ_Bridge_GetVersion` 返回 2、
+  `.bak` 里保留的仍是老 payload、重复运行不会覆盖最早的备份、
+  换进去的 SDK 对 `撤回消息_群聊` 推出 `i64:1|i64:2|i64:3|i32:4`。
+
+### 现场怎么用
+
+1. 已经发布出去的插件 DLL（例如 `XLZ_GroupManager_Python.dll`）**不需要源码**：
+   把它拖到 `PythonSDK\tools\一键修复插件DLL.bat` 上（或 `python upgrade_plugin_dll.py 它.dll`）。
+   空壳和 `xlz_sdk.py` 一起换，`Bridge.protocol` 才会变成 2，宽度推导、错误码通道、SEH 保护才全部生效。
+2. 怀疑还有宿主侧异常时，在插件里加一行 `bridge.set_debug(True)`，
+   外壳会往插件目录写 `debug.log`，每次调用留有 `api / addr / 耗时 / 参数 / 返回 / 异常码`。
+   `addr != 0` 且`耗时 > 0` 才炸 → 问题在宿主函数内部（该去 `.e` 侧加保护）；
+   `addr != 0` 且耗时 0 → 问题在宿主返回之后。
+3. `empty response`（`get_login_info` / `get_group_system_msg`）是 OneBot 适配器侧现象，
+   与桥接层无关，但有了 `耗时` 字段后可以区分"适配器超时"和"宿主根本没调"。
 
 ## License
 

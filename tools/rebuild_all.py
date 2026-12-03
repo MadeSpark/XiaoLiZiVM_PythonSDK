@@ -56,6 +56,10 @@ RUNTIME_DLL = ROOT / "xlz_pyruntime" / "bin" / "Release" / "xlz_pyruntime.dll"
 CORN_DIR = ROOT.parent.parent / "main" / "corn"                  # 小栗子虚拟机_AI工作区\main\corn
 CORN_DLL = CORN_DIR / "xlz_pyruntime.dll"
 PACK_TOOL = SDK / "tools" / "pack_payload.py"
+RESHELL_TOOL = SDK / "tools" / "reshell_plugin_dll.py"   # 给已打好的插件 DLL 换空壳（payload 原样保留）
+UPGRADE_TOOL = SDK / "tools" / "upgrade_plugin_dll.py"    # 换空壳 + 换 payload 里的 xlz_sdk.py
+UPGRADE_PS1 = SDK / "tools" / "upgrade_plugin_dll.ps1"    # 上面那个的 PowerShell 包装（找解释器）
+UPGRADE_BAT = SDK / "tools" / "一键修复插件DLL.bat"        # 拖放入口
 
 # 解决方案：(显示名, .sln 路径, 编译产物)
 SOLUTIONS = [
@@ -92,6 +96,10 @@ RELEASE_FILES = [
     (TEMPLATE_DIR / "xlz_constants.py", RELEASE_TEMPLATE_SUB + "/xlz_constants.py"),
     (TEMPLATE_DIR / "xlz_webui.py", RELEASE_TEMPLATE_SUB + "/xlz_webui.py"),
     (PACK_TOOL, RELEASE_TOOLS_SUB + "/pack_payload.py"),
+    (RESHELL_TOOL, RELEASE_TOOLS_SUB + "/reshell_plugin_dll.py"),
+    (UPGRADE_TOOL, RELEASE_TOOLS_SUB + "/upgrade_plugin_dll.py"),
+    (UPGRADE_PS1, RELEASE_TOOLS_SUB + "/upgrade_plugin_dll.ps1"),
+    (UPGRADE_BAT, RELEASE_TOOLS_SUB + "/一键修复插件DLL.bat"),
 ]
 
 # 可选：把内嵌浏览器内核 MbKit146.dll 一起发出去（webui 运行时需要它）。
@@ -127,7 +135,9 @@ PROMPT_REWRITES = [
         "│   └── xlz_webui.py                   内嵌浏览器（可选），别改\n"
         "└── tools/                           打包地基\n"
         "    ├── XiaoLiZiVM_PythonCompat.dll    C++ 空壳（打包输入）\n"
-        "    └── pack_payload.py                打包工具\n"
+        "    ├── pack_payload.py                打包工具\n"
+        "    ├── reshell_plugin_dll.py          给已打好的插件 DLL 换空壳（不用重打包）\n"
+        "    └── 一键修复插件DLL.bat            ★ 已发布的老插件拖上去就修好\n"
         "```\n"
         "\n"
         "| 路径 | 用途 | 要动吗 |\n"
@@ -139,6 +149,8 @@ PROMPT_REWRITES = [
         "| `template/xlz_webui.py` | 内嵌浏览器窗口（可选，运行时需要 `MbKit146.dll`） | 要用才 import |\n"
         "| `tools/XiaoLiZiVM_PythonCompat.dll` | C++ 空壳（打包地基） | 只当打包输入 |\n"
         "| `tools/pack_payload.py` | 打包工具：把插件目录压进空壳 DLL | 命令行调用 |\n"
+        "| `tools/reshell_plugin_dll.py` | 换壳工具：老插件 DLL 直接换新空壳，payload 不动 | 命令行调用 |\n"
+        "| `tools/一键修复插件DLL.bat` | **已发布的老插件**：拖上去即可，换新空壳 + 新版 `xlz_sdk.py`，自动备份 | 拖放 |\n"
         "| `README.md` | 包说明、打包步骤、回调约定 | 先读它 |\n"
         "\n"
         "> `xlz_sdk.py` 与 `xlz_constants.py` 必须与 `plugin_main.py` 同级 —— `template/` 已按此摆好，"
@@ -241,7 +253,9 @@ Releases/
 │   └── xlz_webui.py                   内嵌浏览器（可选），原样别动
 └── tools/                           打包地基
     ├── XiaoLiZiVM_PythonCompat.dll    C++ 空壳（打包输入）
-    └── pack_payload.py                打包工具
+    ├── pack_payload.py                打包工具
+    ├── reshell_plugin_dll.py          换壳工具（老插件 DLL 换新空壳）
+    └── 一键修复插件DLL.bat            ★ 已发布的老插件拖上去就修好
 ```
 
 | 路径 | 作用 | 写插件时要动吗 |
@@ -253,6 +267,8 @@ Releases/
 | `template/xlz_webui.py` | 内嵌浏览器窗口（可选，运行时需 `MbKit146.dll`） | 要用才 import |
 | `tools/XiaoLiZiVM_PythonCompat.dll` | C++ 空壳（打包地基） | 只作为打包输入 |
 | `tools/pack_payload.py` | 打包工具 | 命令行调用 |
+| `tools/reshell_plugin_dll.py` | 换壳工具：把已打好包的插件 DLL 换成新空壳（payload 原样保留） | 命令行调用 |
+| `tools/一键修复插件DLL.bat` | **已发布的老插件**：拖上去即可，同时换新空壳 + 新版 `xlz_sdk.py`，自动备份 | 拖放 |
 | `AI编写插件提示词.md` | 交给 AI 的提示词 | 填好需求后整份丢给 AI |
 | `README.md` | 本文件 | — |
 
@@ -276,6 +292,39 @@ python tools\pack_payload.py tools\XiaoLiZiVM_PythonCompat.dll MyPlugin output\M
 
 :: 4) 把 output\MyPlugin.dll 放进框架的插件目录，启用即可
 ```
+
+### 已经发布出去的插件 DLL 要修 bug？（一键）
+
+每个插件 DLL 都是「C++ 空壳 + payload zip + 32 字节 footer」，**插件加载的就是它自己体内那份空壳**
+（`Bridge(ctx["dll_path"])`），所以底层修 bug 时没有「替换一个共享 DLL」这回事，只能逐个插件 DLL 换。
+
+把插件 DLL 拖到 `tools\一键修复插件DLL.bat` 上即可，它会一次做完两件事：
+
+1. 把体内的 C++ 空壳换成新版（寄存器保存 / 空地址保护 / SEH 捕获都在空壳里）；
+2. 把 payload 里的 `xlz_sdk.py`、`xlz_constants.py` 换成新版（参数宽度推导 `int -> i32/i64` 在 Python 侧）。
+
+```bat
+:: 拖放（推荐）：插件 DLL（或整个插件目录）直接拖到 bat 图标上
+
+:: 命令行等价于，原地升级并自动备份 MyPlugin.dll.bak：
+python tools\upgrade_plugin_dll.py MyPlugin.dll
+
+:: 只看 payload 里打了哪些文件：
+python tools\upgrade_plugin_dll.py MyPlugin.dll --list
+
+:: 另存一份，不动原文件：
+python tools\upgrade_plugin_dll.py MyPlugin.dll --out MyPlugin_new.dll
+```
+
+> **一定要连 `xlz_sdk.py` 一起换。** 只换空壳（`reshell_plugin_dll.py`）能修掉零参数接口的崩溃，
+> 但老版 `xlz_sdk.py` 仍会把每个 `int` 都当 8 字节压栈，4 字节形参会踩坏栈 —— 那正是
+> `调用指定OneBot接口` 那一半问题。两个都换才是完整修复。
+
+`tools\` 和 `template\` 要放在同一层（默认从 `template\` 里取新空壳之外的两个 Python 文件）。
+工具被单独挪走时用 `--sdk 新版xlz_sdk.py --shell 新空壳.dll` 显式指定，找不到会给出中文提示而不是崩溃。
+
+工具在写盘前逐项校验 footer 魔数、payload 区间、zip 完整性、新空壳的 v2 导出；任何一项不对就报错退出，
+不会产出半个坏 DLL。框架还开着、DLL 被进程占用时它会直接提示你先关框架。
 
 ## 回调约定
 
@@ -454,7 +503,8 @@ def find_msbuild():
                 [str(vswhere), "-latest", "-prerelease", "-products", "*",
                  "-requires", "Microsoft.Component.MSBuild",
                  "-find", r"MSBuild\**\Bin\MSBuild.exe"],
-                capture_output=True, text=True, timeout=60)
+                capture_output=True, text=True, timeout=60,
+                encoding="utf-8", errors="replace")
             for line in r.stdout.splitlines():
                 line = line.strip()
                 if line and Path(line).exists():
@@ -732,6 +782,11 @@ def main():
     errs = []
     if not PACK_TOOL.exists():
         errs.append("找不到打包工具: %s" % PACK_TOOL)
+    if not RESHELL_TOOL.exists():
+        errs.append("找不到换壳工具: %s" % RESHELL_TOOL)
+    for _t in (UPGRADE_TOOL, UPGRADE_PS1, UPGRADE_BAT):
+        if not _t.exists():
+            errs.append("找不到老插件升级工具: %s" % _t)
     for demo, _out in PACKS:
         if not (SDK / demo).is_dir():
             errs.append("找不到 Demo 目录: %s" % (SDK / demo))
@@ -803,6 +858,15 @@ def main():
     if args.releases_only:
         log("[跳过] Demo 成品打包（仅组装成品区模式）")
     else:
+        # 先让 4 个 Demo 的桥接层与模板保持一致 —— 每个插件 DLL 都是把自己的
+        # Python 源码打进 payload，模板改了不同步，打出来的还是旧桥接层。
+        if not args.dry_run:
+            src_sdk = TEMPLATE_DIR / "xlz_sdk.py"
+            for demo, _out in PACKS:
+                dst_sdk = SDK / demo / "xlz_sdk.py"
+                if not dst_sdk.exists() or dst_sdk.read_bytes() != src_sdk.read_bytes():
+                    shutil.copy2(src_sdk, dst_sdk)
+                    log("[同步] %s/xlz_sdk.py" % demo)
         log("[打包] Demo 成品 DLL")
         for demo, outname in PACKS:
             out_dll = OUT / outname
@@ -810,7 +874,8 @@ def main():
                 log("       [计划] %-22s -> %s" % (demo, outname))
                 continue
             cmd = [sys.executable, str(PACK_TOOL), str(SHELL_DLL), str(SDK / demo), str(out_dll)]
-            r = subprocess.run(cmd, capture_output=True, text=True)
+            r = subprocess.run(cmd, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace")
             if r.returncode != 0:
                 log("[错误] 打包失败: %s" % demo)
                 log((r.stdout or "") + (r.stderr or ""))
@@ -827,6 +892,13 @@ def main():
             (SHELL_DLL, SDK / "exports.def", "XLZ_Bridge_SetAsync 等新接口是否真的编进去了"),
             (RUNTIME_DLL, ROOT / "xlz_pyruntime" / "exports.def", "XLZ_PyIsInitialized 是否真的编进去了"),
         ]
+        # 每个 Demo 成品都是「空壳 + payload + footer」，导出表必须与空壳一致 ——
+        # 顺手一起校验，免得把「打错空壳」的成品发出去。
+        if not args.releases_only:
+            for _demo, outname in PACKS:
+                packed = OUT / outname
+                if packed.exists():
+                    checks.append((packed, SDK / "exports.def", "成品里嵌的是不是新空壳"))
         bad = 0
         for dll, def_file, why in checks:
             want = def_names(def_file)

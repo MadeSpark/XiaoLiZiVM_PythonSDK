@@ -8,6 +8,7 @@
 #include "../CppSDK/include/xlz_exports.h"
 #include "../CppSDK/include/xlz_sdk.h"
 #include "../CppSDK/include/xlz_zh_names_utf8.h"
+#include "xlz_api_signatures.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -16,6 +17,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -173,6 +175,12 @@ static std::string UnescapeFlatText(const std::string& s)
 	return o;
 }
 
+static std::vector<std::string> Split(const std::string& s,char sep)
+{
+	std::vector<std::string> o; std::string c;
+	for(char ch:s){if(ch==sep){o.push_back(c);c.clear();}else c+=ch;} o.push_back(c); return o;
+}
+
 static void TrimRightAsciiWhitespace(std::string& s)
 {
 	while(!s.empty()){
@@ -209,38 +217,241 @@ static bool ResolveSelfPath()
 	return !g_dllDirUtf8.empty();
 }
 
-static std::vector<std::string> Split(const std::string& s,char sep)
+// ── 最近一次桥接错误（thread_local，供 Python 侧读取）──────────────
+// 错误码与 xlz_sdk.py 的 E_* 常量一一对应。
+#define XLZ_E_OK                     0u
+#define XLZ_E_NO_API_ADDRESS         1u
+#define XLZ_E_ARG_LAYOUT             2u
+#define XLZ_E_HOST_ACCESS_VIOLATION  3u
+#define XLZ_E_HOST_EXCEPTION         4u
+#define XLZ_E_BAD_ARGS_STRING        5u
+#define XLZ_E_EMPTY_RETURN           6u
+#define XLZ_E_INVALID_ARG            7u
+
+static thread_local unsigned int g_lastErrCode = XLZ_E_OK;
+static thread_local std::string g_lastErrText;
+
+static void SetLastErr(unsigned int code, const std::string& text)
 {
-	std::vector<std::string> o; std::string c;
-	for(char ch:s){if(ch==sep){o.push_back(c);c.clear();}else c+=ch;} o.push_back(c); return o;
+	g_lastErrCode = code;
+	g_lastErrText = text;
 }
 
-static std::vector<uint32_t> BuildPackedArgs(const char* s)
+// ── 参数串解析（v1 "s:abc" 与 v2 "s3:abc" 都接受）──────────────────
+// 宽度类: l=8字节  i/b/p/s=4字节
+struct ParsedArg
 {
-	xlz::ArgPacker p;
-	if(!s||!*s) return p.Data();
-	for(const auto& item:Split(s,'|')){
-		auto pos=item.find(':'); if(pos==std::string::npos) continue;
-		const std::string t=item.substr(0,pos),v=item.substr(pos+1);
-		if(t=="u32") p.PushU32((uint32_t)std::stoul(v));
-		else if(t=="u64") p.PushU64((uint64_t)std::stoull(v));
-		else if(t=="i32") p.PushU32((uint32_t)std::stol(v));
-		else if(t=="i64") p.PushU64((uint64_t)std::stoll(v));
-		else if(t=="b") p.PushU32((v=="1"||v=="true")?1u:0u);
-		else if(t=="p") p.PushPtr((const void*)(uintptr_t)std::stoull(v));
-		else if(t=="s"){g_tempUsc2AnsiPool.push_back(xlz::Utf8ToUsc2Ansi(v.c_str()));p.PushPtr(g_tempUsc2AnsiPool.back().c_str());}
+	char code;
+	std::string text;
+};
+
+static bool ParseArgsString(const char* s, std::vector<ParsedArg>& out, std::string& err)
+{
+	out.clear();
+	if(s == nullptr || *s == 0) return true;
+	const char* p = s;
+	while(*p != 0)
+	{
+		const char* colon = std::strchr(p, ':');
+		if(colon == nullptr)
+		{
+			err = std::string("参数串缺少 ':'，位置: ") + p;
+			return false;
+		}
+		const std::string tag(p, colon - p);
+		char code = 0;
+		// v2 写法把长度放在标记里：s3:abc（3 是 UTF-8 字节数）
+		unsigned long len = 0;
+		bool lengthPrefixed = false;
+		if(tag.size() > 1 && tag[0] == 's')
+		{
+			bool digits = true;
+			for(size_t k = 1; k < tag.size(); ++k)
+			{
+				if(tag[k] < '0' || tag[k] > '9') { digits = false; break; }
+			}
+			if(digits)
+			{
+				code = 's';
+				len = std::strtoul(tag.c_str() + 1, nullptr, 10);
+				lengthPrefixed = true;
+			}
+		}
+		if(code == 0)
+		{
+			if(tag == "s") code = 's';
+			else if(tag == "p") code = 'p';
+			else if(tag == "b") code = 'b';
+			else if(tag == "i32" || tag == "u32") code = 'i';
+			else if(tag == "i64" || tag == "u64") code = 'l';
+			else
+			{
+				err = "未知参数标记: " + tag;
+				return false;
+			}
+		}
+		p = colon + 1;
+
+		// 兼容旧的 "s:3:abc" 双冒号写法
+		if(code == 's' && !lengthPrefixed && *p >= '0' && *p <= '9')
+		{
+			char* endp = nullptr;
+			const unsigned long l2 = std::strtoul(p, &endp, 10);
+			if(endp != nullptr && *endp == ':')
+			{
+				len = l2;
+				p = endp + 1;
+				lengthPrefixed = true;
+			}
+		}
+
+		if(lengthPrefixed)
+		{
+			out.push_back(ParsedArg{code, std::string(p, len)});
+			p += len;
+		}
+		else
+		{
+			const char* bar = std::strchr(p, '|');
+			const size_t n = bar ? static_cast<size_t>(bar - p) : std::strlen(p);
+			out.push_back(ParsedArg{code, std::string(p, n)});
+			p += n;
+		}
+
+		if(*p == '|') ++p;
+		else if(*p != 0)
+		{
+			err = std::string("参数串长度前缀与实际内容不符，剩余: ") + p;
+			return false;
+		}
 	}
-	return p.Data();
+	return true;
 }
 
-static std::vector<uint32_t> BuildPackedArgsWithPluginKey(const char* s)
+static int WidthOfCode(char c)
 {
+	// 与 xlz_api_signatures.h 的宽度码一致
+	return (c == 'L') ? 8 : 4;
+}
+
+static int WidthOfParsed(char c)
+{
+	return (c == 'l') ? 8 : 4;
+}
+
+// 按 类模块_corn.txt 的签名校验宽度，然后压栈（pluginkey 永远在最前）
+static bool PackArgsForApi(const char* api, const char* s, std::vector<uint32_t>& out, std::string& err)
+{
+	std::vector<ParsedArg> items;
+	if(!ParseArgsString(s, items, err)) return false;
+
+	const xlz::ApiSig* sig = xlz::FindApiSig(api);
+	if(sig != nullptr)
+	{
+		const size_t want = std::strlen(sig->args);
+		if(items.size() != want)
+		{
+			err = "参数个数不符: 类模块声明 " + std::to_string(want) + " 个(" + sig->args
+				+ ")，收到 " + std::to_string(items.size()) + " 个";
+			return false;
+		}
+		for(size_t i = 0; i < want; ++i)
+		{
+			const int w = WidthOfCode(sig->args[i]);
+			const int g = WidthOfParsed(items[i].code);
+			if(w != g)
+			{
+				err = "第 " + std::to_string(i + 1) + " 个参数宽度不符: 声明 "
+					+ std::string(1, sig->args[i]) + "(" + std::to_string(w) + "字节)，收到 "
+					+ std::to_string(g) + " 字节";
+				return false;
+			}
+		}
+	}
+
+	if(g_tempUsc2AnsiPool.size() > 1024) g_tempUsc2AnsiPool.clear(); // 防长跑内存膨胀
+
 	xlz::ArgPacker p;
 	p.PushPtr(g_sdk.PluginKey().c_str());
-	auto rest = BuildPackedArgs(s);
-	auto out = p.Data();
-	out.insert(out.end(), rest.begin(), rest.end());
-	return out;
+	for(const ParsedArg& it : items)
+	{
+		switch(it.code)
+		{
+		case 'l': p.PushU64(static_cast<uint64_t>(std::strtoull(it.text.c_str(), nullptr, 10))); break;
+		case 'i': p.PushU32(static_cast<uint32_t>(std::strtoll(it.text.c_str(), nullptr, 10))); break;
+		case 'b': p.PushU32((it.text == "1" || it.text == "true") ? 1u : 0u); break;
+		case 'p': p.PushPtr(reinterpret_cast<const void*>(static_cast<uintptr_t>(std::strtoull(it.text.c_str(), nullptr, 10)))); break;
+		case 's':
+			g_tempUsc2AnsiPool.push_back(xlz::Utf8ToUsc2Ansi(it.text.c_str()));
+			p.PushPtr(g_tempUsc2AnsiPool.back().c_str());
+			break;
+		default: err = "内部错误: 未处理的宽度类"; return false;
+		}
+	}
+	out = p.Data();
+	return true;
+}
+
+// ── SEH 保护：宿主 API 内部崩溃不再炸掉整个框架 ─────────────────────
+// 约束：__try 所在函数不能有需要析构的局部对象（C2712），
+//       因此这里只做裸调用，返回值转换放到调用方完成。
+static const char* RawCallPtrGuarded(uintptr_t addr, const std::vector<uint32_t>& packed, unsigned int* exc)
+{
+	*exc = 0;
+	__try
+	{
+		return static_cast<const char*>(xlz::StdCallInvoker::CallPtr(addr, packed));
+	}
+	__except(*exc = static_cast<unsigned int>(::GetExceptionCode()), EXCEPTION_EXECUTE_HANDLER)
+	{
+		return nullptr;
+	}
+}
+
+static unsigned int RawCallU32Guarded(uintptr_t addr, const std::vector<uint32_t>& packed, unsigned int* exc)
+{
+	*exc = 0;
+	__try
+	{
+		return xlz::StdCallInvoker::CallU32(addr, packed);
+	}
+	__except(*exc = static_cast<unsigned int>(::GetExceptionCode()), EXCEPTION_EXECUTE_HANDLER)
+	{
+		return 0;
+	}
+}
+
+static void RawCallVoidGuarded(uintptr_t addr, const std::vector<uint32_t>& packed, unsigned int* exc)
+{
+	*exc = 0;
+	__try
+	{
+		xlz::StdCallInvoker::CallVoid(addr, packed);
+	}
+	__except(*exc = static_cast<unsigned int>(::GetExceptionCode()), EXCEPTION_EXECUTE_HANDLER)
+	{
+	}
+}
+
+static std::string ExceptionName(unsigned int code)
+{
+	switch(code)
+	{
+	case EXCEPTION_ACCESS_VIOLATION: return "EXCEPTION_ACCESS_VIOLATION";
+	case EXCEPTION_STACK_OVERFLOW: return "EXCEPTION_STACK_OVERFLOW";
+	case EXCEPTION_INT_DIVIDE_BY_ZERO: return "EXCEPTION_INT_DIVIDE_BY_ZERO";
+	case EXCEPTION_ILLEGAL_INSTRUCTION: return "EXCEPTION_ILLEGAL_INSTRUCTION";
+	case EXCEPTION_PRIV_INSTRUCTION: return "EXCEPTION_PRIV_INSTRUCTION";
+	case EXCEPTION_IN_PAGE_ERROR: return "EXCEPTION_IN_PAGE_ERROR";
+	default: return "SEH";
+	}
+}
+
+static std::string Hex(unsigned int v)
+{
+	char b[16] = {};
+	std::snprintf(b, sizeof(b), "0x%08X", v);
+	return b;
 }
 
 static std::string ReadAllText(const std::string& p)
@@ -489,28 +700,187 @@ XLZ_API const char* XLZ_CALL XLZ_Bridge_SendGroupMessage(long long myUin,long lo
 	return g_lastUtf8Ret.c_str();
 }
 
+// ── 协议/诊断导出（v2）────────────────────────────────────────────
+// 版本号高 16 位为协议主版本，低 16 位为修订号。
+#define XLZ_BRIDGE_PROTOCOL_VERSION 0x00020000u
+
+XLZ_API unsigned int XLZ_CALL XLZ_Bridge_GetVersion()
+{
+	return XLZ_BRIDGE_PROTOCOL_VERSION;
+}
+
+XLZ_API unsigned int XLZ_CALL XLZ_Bridge_GetLastErrorCode()
+{
+	return g_lastErrCode;
+}
+
+XLZ_API const char* XLZ_CALL XLZ_Bridge_GetLastErrorText()
+{
+	return g_lastErrText.c_str();
+}
+
+XLZ_API void XLZ_CALL XLZ_Bridge_SetDebug(int enabled)
+{
+	g_debugEnabled = (enabled != 0);
+	ForceLog(std::string("XLZ_Bridge_SetDebug: ") + (enabled ? "1" : "0"));
+}
+
+// 宿主 apidata 里是否登记了该 API（= 当前插件是否被授权）
+XLZ_API int XLZ_CALL XLZ_Bridge_HasApi(const char* api)
+{
+	if(api == nullptr || *api == 0) return 0;
+	return g_sdk.Resolver().GetAddress(api) != 0 ? 1 : 0;
+}
+
+// 离线校验：不真正调用宿主，只检查参数串能否按签名成功压栈
+XLZ_API const char* XLZ_CALL XLZ_Bridge_ValidateCall(const char* api,const char* args)
+{
+	static thread_local std::string err;
+	std::vector<uint32_t> packed;
+	err.clear();
+	const unsigned int savedCode = g_lastErrCode;
+	const std::string savedText = g_lastErrText;
+	if(!PackArgsForApi(api ? api : "", args, packed, err))
+	{
+		g_lastErrCode = savedCode;
+		g_lastErrText = savedText;
+		return err.c_str();
+	}
+	g_lastErrCode = savedCode;
+	g_lastErrText = savedText;
+	return nullptr;
+}
+
+// ── 三种调用形态 ──────────────────────────────────────────────────
 XLZ_API const char* XLZ_CALL XLZ_Bridge_CallApiReturnUtf8(const char* api,const char* args)
 {
-	DebugLog(std::string("XLZ_Bridge_CallApiReturnUtf8: api=")+(api?api:"null")+", args="+(args?args:"null"));
-	g_lastUtf8Ret=g_sdk.CallApiReturnUtf8(api?api:"",BuildPackedArgsWithPluginKey(args));
-	NormalizeReturnedUtf8(api, g_lastUtf8Ret);
-	DebugLog(std::string("XLZ_Bridge_CallApiReturnUtf8: ret=")+g_lastUtf8Ret);
+	const char* apiName = api ? api : "";
+	g_lastUtf8Ret.clear();
+	SetLastErr(XLZ_E_OK, "");
+
+	std::vector<uint32_t> packed;
+	std::string err;
+	if(!PackArgsForApi(apiName, args, packed, err))
+	{
+		SetLastErr(XLZ_E_ARG_LAYOUT, err);
+		ForceLog(std::string("[桥接] 参数宽度校验失败 api=") + apiName + " : " + err
+			+ " | args=" + (args ? args : ""));
+		return g_lastUtf8Ret.c_str();
+	}
+	const uintptr_t addr = g_sdk.Resolver().GetAddress(apiName);
+	if(addr == 0)
+	{
+		SetLastErr(XLZ_E_NO_API_ADDRESS, std::string("apidata 中没有 ") + apiName);
+		ForceLog(std::string("[桥接] 未注册的 API(无权限/版本不支持): ") + apiName);
+		return g_lastUtf8Ret.c_str();
+	}
+
+	const DWORD t0 = ::GetTickCount();
+	unsigned int exc = 0;
+	const char* p = RawCallPtrGuarded(addr, packed, &exc);
+	const DWORD dt = ::GetTickCount() - t0;
+
+	if(exc != 0)
+	{
+		SetLastErr((exc == EXCEPTION_ACCESS_VIOLATION) ? XLZ_E_HOST_ACCESS_VIOLATION : XLZ_E_HOST_EXCEPTION,
+			ExceptionName(exc) + " (" + Hex(exc) + ")");
+		ForceLog(std::string("[桥接] 宿主 API 异常 api=") + apiName + " exc=" + Hex(exc)
+			+ " addr=" + Hex(static_cast<unsigned int>(addr)) + " 耗时=" + std::to_string(dt) + "ms"
+			+ " args=" + (args ? args : ""));
+		return g_lastUtf8Ret.c_str();
+	}
+	if(p == nullptr)
+	{
+		// 调用本身没崩，宿主返回了空指针：适配器 empty response 一类
+		SetLastErr(XLZ_E_EMPTY_RETURN, std::string("宿主返回空指针: ") + apiName);
+		DebugLog(std::string("[桥接] 空返回 api=") + apiName + " 耗时=" + std::to_string(dt) + "ms");
+		return g_lastUtf8Ret.c_str();
+	}
+	g_lastUtf8Ret = xlz::Usc2AnsiToUtf8(p);
+	NormalizeReturnedUtf8(apiName, g_lastUtf8Ret);
+	DebugLog(std::string("[桥接] OK api=") + apiName + " addr=" + Hex(static_cast<unsigned int>(addr))
+		+ " 耗时=" + std::to_string(dt) + "ms args=" + (args ? args : "")
+		+ " ret=" + g_lastUtf8Ret);
 	return g_lastUtf8Ret.c_str();
 }
 
 XLZ_API unsigned int XLZ_CALL XLZ_Bridge_CallApiReturnU32(const char* api,const char* args)
 {
-	return g_sdk.CallApiReturnU32(api?api:"",BuildPackedArgsWithPluginKey(args));
+	const char* apiName = api ? api : "";
+	SetLastErr(XLZ_E_OK, "");
+
+	std::vector<uint32_t> packed;
+	std::string err;
+	if(!PackArgsForApi(apiName, args, packed, err))
+	{
+		SetLastErr(XLZ_E_ARG_LAYOUT, err);
+		ForceLog(std::string("[桥接] 参数宽度校验失败 api=") + apiName + " : " + err
+			+ " | args=" + (args ? args : ""));
+		return 0;
+	}
+	const uintptr_t addr = g_sdk.Resolver().GetAddress(apiName);
+	if(addr == 0)
+	{
+		SetLastErr(XLZ_E_NO_API_ADDRESS, std::string("apidata 中没有 ") + apiName);
+		ForceLog(std::string("[桥接] 未注册的 API(无权限/版本不支持): ") + apiName);
+		return 0;
+	}
+
+	unsigned int exc = 0;
+	const unsigned int r = RawCallU32Guarded(addr, packed, &exc);
+	if(exc != 0)
+	{
+		SetLastErr((exc == EXCEPTION_ACCESS_VIOLATION) ? XLZ_E_HOST_ACCESS_VIOLATION : XLZ_E_HOST_EXCEPTION,
+			ExceptionName(exc) + " (" + Hex(exc) + ")");
+		ForceLog(std::string("[桥接] 宿主 API 异常 api=") + apiName + " exc=" + Hex(exc)
+			+ " args=" + (args ? args : ""));
+		return 0;
+	}
+	return r;
 }
 
 XLZ_API void XLZ_CALL XLZ_Bridge_CallApiVoid(const char* api,const char* args)
 {
-	g_sdk.CallApiVoid(api?api:"",BuildPackedArgsWithPluginKey(args));
+	const char* apiName = api ? api : "";
+	SetLastErr(XLZ_E_OK, "");
+
+	std::vector<uint32_t> packed;
+	std::string err;
+	if(!PackArgsForApi(apiName, args, packed, err))
+	{
+		SetLastErr(XLZ_E_ARG_LAYOUT, err);
+		ForceLog(std::string("[桥接] 参数宽度校验失败 api=") + apiName + " : " + err);
+		return;
+	}
+	const uintptr_t addr = g_sdk.Resolver().GetAddress(apiName);
+	if(addr == 0)
+	{
+		SetLastErr(XLZ_E_NO_API_ADDRESS, std::string("apidata 中没有 ") + apiName);
+		ForceLog(std::string("[桥接] 未注册的 API(无权限/版本不支持): ") + apiName);
+		return;
+	}
+
+	unsigned int exc = 0;
+	RawCallVoidGuarded(addr, packed, &exc);
+	if(exc != 0)
+	{
+		SetLastErr((exc == EXCEPTION_ACCESS_VIOLATION) ? XLZ_E_HOST_ACCESS_VIOLATION : XLZ_E_HOST_EXCEPTION,
+			ExceptionName(exc) + " (" + Hex(exc) + ")");
+		ForceLog(std::string("[桥接] 宿主 API 异常 api=") + apiName + " exc=" + Hex(exc));
+	}
 }
 
 // 专用图片上传接口：在C++层持有图片数据，避免Python GC问题
 XLZ_API const char* XLZ_CALL XLZ_Bridge_UploadGroupImage(long long myUin, long long groupUin, int isFlash, const void* picData, int picSize)
 {
+	g_lastUtf8Ret.clear();
+	SetLastErr(XLZ_E_OK, "");
+	if(picData == nullptr || picSize <= 0)
+	{
+		SetLastErr(XLZ_E_INVALID_ARG, "图片数据为空");
+		ForceLog(std::string("[桥接] UploadGroupImage 图片数据为空 size=") + std::to_string(picSize));
+		return g_lastUtf8Ret.c_str();
+	}
 	DebugLog(std::string("XLZ_Bridge_UploadGroupImage: myUin=")+std::to_string(myUin)+", groupUin="+std::to_string(groupUin)+", size="+std::to_string(picSize));
 	// 在C++层复制一份数据，确保框架读取时数据有效
 	std::vector<char> buf(static_cast<const char*>(picData), static_cast<const char*>(picData)+picSize);
@@ -972,7 +1342,7 @@ XLZ_API const char* XLZ_CALL apprun(const char* pluginkey,const char* apidata)
 			{"\xE5\x8F\x96\xE7\xBE\xA4\xE5\x90\x8D\xE7\x89\x87", xlz::kApiName_GetGroupCard_Utf8},
 			{"\xE8\xAE\xBE\xE7\xBD\xAE\xE7\xBE\xA4\xE5\x90\x8D\xE7\x89\x87", xlz::kApiName_SetGroupCard_Utf8},
 			{"\xE6\x8F\x90\xE5\x8F\x96\xE5\x9B\xBE\xE7\x89\x87\xE6\x96\x87\xE5\xAD\x97", xlz::kApiName_ExtractTextFromImage_Utf8},
-			{"\xE8\xB0\x83\xE7\x94\xA8\xE6\x8C\x87\xE5\xAE\x9AOneBotInterface", xlz::kApiName_CallOneBotInterface_Utf8},
+			{"\xE8\xB0\x83\xE7\x94\xA8\xE6\x8C\x87\xE5\xAE\x9AOneBot\xE6\x8E\xA5\xE5\x8F\xA3", xlz::kApiName_CallOneBotInterface_Utf8},
 			{"\xE5\x8F\x96\xE7\xBE\xA4\xE6\x88\x90\xE5\x91\x98\xE4\xBF\xA1\xE6\x81\xAF", xlz::kApiName_GetGroupMemberInfo_Utf8},
 			{"\xE5\x8F\x96\xE6\x8F\x92\xE4\xBB\xB6\xE6\x95\xB0\xE6\x8D\xAE\xE7\x9B\xAE\xE5\xBD\x95", xlz::kApiName_GetPluginDataDirectory_Utf8},
 			{"\xE9\x87\x8D\xE8\xBD\xBD\xE8\x87\xAA\xE8\xBA\xAB", xlz::kApiName_ReloadItSelf_Utf8},
