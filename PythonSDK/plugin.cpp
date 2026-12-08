@@ -395,40 +395,62 @@ static bool PackArgsForApi(const char* api, const char* s, std::vector<uint32_t>
 // ── SEH 保护：宿主 API 内部崩溃不再炸掉整个框架 ─────────────────────
 // 约束：__try 所在函数不能有需要析构的局部对象（C2712），
 //       因此这里只做裸调用，返回值转换放到调用方完成。
-static const char* RawCallPtrGuarded(uintptr_t addr, const std::vector<uint32_t>& packed, unsigned int* exc)
+// 取证：除了异常码，还要拿到「读/写、被访问的地址、出错指令」，否则
+//       只知道「宿主动了手」却不知道动的是哪，无法定位责任方。
+struct SehInfo
 {
-	*exc = 0;
+	unsigned int code;       // ExceptionCode
+	unsigned int accessKind; // ExceptionInformation[0]: 0=读 1=写 8=DEP
+	unsigned int faultAddr;  // ExceptionInformation[1]: 触发异常的地址
+	unsigned int eip;        // 出错指令地址（谁在访存）
+};
+
+static const char* RawCallPtrGuarded(uintptr_t addr, const std::vector<uint32_t>& packed, SehInfo* seh)
+{
+	*seh = SehInfo();
 	__try
 	{
 		return static_cast<const char*>(xlz::StdCallInvoker::CallPtr(addr, packed));
 	}
-	__except(*exc = static_cast<unsigned int>(::GetExceptionCode()), EXCEPTION_EXECUTE_HANDLER)
+	__except(seh->code = static_cast<unsigned int>(::GetExceptionCode()),
+		seh->accessKind = static_cast<unsigned int>(GetExceptionInformation()->ExceptionRecord->ExceptionInformation[0]),
+		seh->faultAddr = static_cast<unsigned int>(GetExceptionInformation()->ExceptionRecord->ExceptionInformation[1]),
+		seh->eip = static_cast<unsigned int>(GetExceptionInformation()->ContextRecord->Eip),
+		EXCEPTION_EXECUTE_HANDLER)
 	{
 		return nullptr;
 	}
 }
 
-static unsigned int RawCallU32Guarded(uintptr_t addr, const std::vector<uint32_t>& packed, unsigned int* exc)
+static unsigned int RawCallU32Guarded(uintptr_t addr, const std::vector<uint32_t>& packed, SehInfo* seh)
 {
-	*exc = 0;
+	*seh = SehInfo();
 	__try
 	{
 		return xlz::StdCallInvoker::CallU32(addr, packed);
 	}
-	__except(*exc = static_cast<unsigned int>(::GetExceptionCode()), EXCEPTION_EXECUTE_HANDLER)
+	__except(seh->code = static_cast<unsigned int>(::GetExceptionCode()),
+		seh->accessKind = static_cast<unsigned int>(GetExceptionInformation()->ExceptionRecord->ExceptionInformation[0]),
+		seh->faultAddr = static_cast<unsigned int>(GetExceptionInformation()->ExceptionRecord->ExceptionInformation[1]),
+		seh->eip = static_cast<unsigned int>(GetExceptionInformation()->ContextRecord->Eip),
+		EXCEPTION_EXECUTE_HANDLER)
 	{
 		return 0;
 	}
 }
 
-static void RawCallVoidGuarded(uintptr_t addr, const std::vector<uint32_t>& packed, unsigned int* exc)
+static void RawCallVoidGuarded(uintptr_t addr, const std::vector<uint32_t>& packed, SehInfo* seh)
 {
-	*exc = 0;
+	*seh = SehInfo();
 	__try
 	{
 		xlz::StdCallInvoker::CallVoid(addr, packed);
 	}
-	__except(*exc = static_cast<unsigned int>(::GetExceptionCode()), EXCEPTION_EXECUTE_HANDLER)
+	__except(seh->code = static_cast<unsigned int>(::GetExceptionCode()),
+		seh->accessKind = static_cast<unsigned int>(GetExceptionInformation()->ExceptionRecord->ExceptionInformation[0]),
+		seh->faultAddr = static_cast<unsigned int>(GetExceptionInformation()->ExceptionRecord->ExceptionInformation[1]),
+		seh->eip = static_cast<unsigned int>(GetExceptionInformation()->ContextRecord->Eip),
+		EXCEPTION_EXECUTE_HANDLER)
 	{
 	}
 }
@@ -452,6 +474,48 @@ static std::string Hex(unsigned int v)
 	char b[16] = {};
 	std::snprintf(b, sizeof(b), "0x%08X", v);
 	return b;
+}
+
+// 把 SEH 拆成人能读的一行：访问类型 + 触发地址 + 出错指令 + 归属模块
+static std::string DescribeSeh(const SehInfo& seh)
+{
+	const char* kind = "?";
+	switch(seh.accessKind)
+	{
+	case 0: kind = "read"; break;
+	case 1: kind = "write"; break;
+	case 8: kind = "dep"; break;
+	default: kind = "exec"; break;
+	}
+	std::string out = std::string("access=") + kind + " fault=" + Hex(seh.faultAddr)
+		+ " eip=" + Hex(seh.eip);
+	HMODULE hm = nullptr;
+	if(::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		reinterpret_cast<LPCWSTR>(static_cast<uintptr_t>(seh.eip)), &hm) && hm != nullptr)
+	{
+		wchar_t path[MAX_PATH] = {};
+		const DWORD n = ::GetModuleFileNameW(hm, path, MAX_PATH);
+		std::wstring w(path, n);
+		const size_t slash = w.find_last_of(L"\\/");
+		const std::wstring base = (slash == std::wstring::npos) ? w : w.substr(slash + 1);
+		const unsigned int rva = seh.eip - static_cast<unsigned int>(reinterpret_cast<uintptr_t>(hm));
+		std::string baseUtf8;
+		if(!base.empty())
+		{
+			const int need = ::WideCharToMultiByte(CP_UTF8, 0, base.c_str(), static_cast<int>(base.size()), nullptr, 0, nullptr, nullptr);
+			if(need > 0)
+			{
+				baseUtf8.resize(static_cast<size_t>(need));
+				::WideCharToMultiByte(CP_UTF8, 0, base.c_str(), static_cast<int>(base.size()), &baseUtf8[0], need, nullptr, nullptr);
+			}
+		}
+		out += " mod=" + baseUtf8 + "+" + Hex(rva);
+	}
+	else
+	{
+		out += " mod=<unknown>";
+	}
+	return out;
 }
 
 static std::string ReadAllText(const std::string& p)
@@ -776,15 +840,16 @@ XLZ_API const char* XLZ_CALL XLZ_Bridge_CallApiReturnUtf8(const char* api,const 
 	}
 
 	const DWORD t0 = ::GetTickCount();
-	unsigned int exc = 0;
-	const char* p = RawCallPtrGuarded(addr, packed, &exc);
+	SehInfo seh;
+	const char* p = RawCallPtrGuarded(addr, packed, &seh);
 	const DWORD dt = ::GetTickCount() - t0;
 
-	if(exc != 0)
+	if(seh.code != 0)
 	{
-		SetLastErr((exc == EXCEPTION_ACCESS_VIOLATION) ? XLZ_E_HOST_ACCESS_VIOLATION : XLZ_E_HOST_EXCEPTION,
-			ExceptionName(exc) + " (" + Hex(exc) + ")");
-		ForceLog(std::string("[桥接] 宿主 API 异常 api=") + apiName + " exc=" + Hex(exc)
+		const std::string detail = DescribeSeh(seh);
+		SetLastErr((seh.code == EXCEPTION_ACCESS_VIOLATION) ? XLZ_E_HOST_ACCESS_VIOLATION : XLZ_E_HOST_EXCEPTION,
+			ExceptionName(seh.code) + " (" + Hex(seh.code) + ") " + detail);
+		ForceLog(std::string("[桥接] 宿主 API 异常 api=") + apiName + " exc=" + Hex(seh.code) + " " + detail
 			+ " addr=" + Hex(static_cast<unsigned int>(addr)) + " 耗时=" + std::to_string(dt) + "ms"
 			+ " args=" + (args ? args : ""));
 		return g_lastUtf8Ret.c_str();
@@ -826,13 +891,14 @@ XLZ_API unsigned int XLZ_CALL XLZ_Bridge_CallApiReturnU32(const char* api,const 
 		return 0;
 	}
 
-	unsigned int exc = 0;
-	const unsigned int r = RawCallU32Guarded(addr, packed, &exc);
-	if(exc != 0)
+	SehInfo seh;
+	const unsigned int r = RawCallU32Guarded(addr, packed, &seh);
+	if(seh.code != 0)
 	{
-		SetLastErr((exc == EXCEPTION_ACCESS_VIOLATION) ? XLZ_E_HOST_ACCESS_VIOLATION : XLZ_E_HOST_EXCEPTION,
-			ExceptionName(exc) + " (" + Hex(exc) + ")");
-		ForceLog(std::string("[桥接] 宿主 API 异常 api=") + apiName + " exc=" + Hex(exc)
+		const std::string detail = DescribeSeh(seh);
+		SetLastErr((seh.code == EXCEPTION_ACCESS_VIOLATION) ? XLZ_E_HOST_ACCESS_VIOLATION : XLZ_E_HOST_EXCEPTION,
+			ExceptionName(seh.code) + " (" + Hex(seh.code) + ") " + detail);
+		ForceLog(std::string("[桥接] 宿主 API 异常 api=") + apiName + " exc=" + Hex(seh.code) + " " + detail
 			+ " args=" + (args ? args : ""));
 		return 0;
 	}
@@ -860,13 +926,14 @@ XLZ_API void XLZ_CALL XLZ_Bridge_CallApiVoid(const char* api,const char* args)
 		return;
 	}
 
-	unsigned int exc = 0;
-	RawCallVoidGuarded(addr, packed, &exc);
-	if(exc != 0)
+	SehInfo seh;
+	RawCallVoidGuarded(addr, packed, &seh);
+	if(seh.code != 0)
 	{
-		SetLastErr((exc == EXCEPTION_ACCESS_VIOLATION) ? XLZ_E_HOST_ACCESS_VIOLATION : XLZ_E_HOST_EXCEPTION,
-			ExceptionName(exc) + " (" + Hex(exc) + ")");
-		ForceLog(std::string("[桥接] 宿主 API 异常 api=") + apiName + " exc=" + Hex(exc));
+		const std::string detail = DescribeSeh(seh);
+		SetLastErr((seh.code == EXCEPTION_ACCESS_VIOLATION) ? XLZ_E_HOST_ACCESS_VIOLATION : XLZ_E_HOST_EXCEPTION,
+			ExceptionName(seh.code) + " (" + Hex(seh.code) + ") " + detail);
+		ForceLog(std::string("[桥接] 宿主 API 异常 api=") + apiName + " exc=" + Hex(seh.code) + " " + detail);
 	}
 }
 

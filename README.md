@@ -868,6 +868,27 @@ ctypes 一律翻译成同一句话 —— 光看日志无法区分。所以这�
 3. `empty response`（`get_login_info` / `get_group_system_msg`）是 OneBot 适配器侧现象，
    与桥接层无关，但有了 `耗时` 字段后可以区分"适配器超时"和"宿主根本没调"。
 
+### py-v2.1：`code=3` 现场归因（宿主侧）
+
+协议 v2 上线后，用户机器上又出现另一种 `code=3`：只有 `取框架QQ` 与 `调用指定OneBot接口` 两个 API
+连续失败 6.5 小时，其余 API 一切正常。完整取证与实验见
+[「code=3（0xC0000005 访问违例）诊断报告」](docs/诊断-code3-访问违例.md)，结论是：
+
+- 这两个 API 是**唯二需要同步问适配器**的宿主 API；用户宿主为 **V3.1.9**，其「适配器断线后重连永久卡死」缺陷在
+  **3.2.0** 才修复（更新日志第 1 条），异常指令落在宿主模块内 ⇒ 属于宿主缺陷，不是壳层或插件缺陷。
+- 本地 V3.2.0 上同一插件长跑、多线程高压、强杀/挂起适配器，`宿主 API 异常` 计数始终为 0。
+
+本版改进：
+
+1. **SEH 取证落到一行**：`[桥接] 宿主 API 异常 api=… access=read|write|dep fault=0x… eip=0x… mod=模块+RVA`，
+   直接指明「谁在访存」，责任方不再靠猜（见 `plugin.cpp` 的 `SehInfo` / `DescribeSeh`）。
+2. **权限机制写进文档**：宿主会把 `appinfo` 的 `data.needapilist` 合并进 `app_plugin_sets.db` 的 `pluginsets`
+   并补 `safe=1 / state=1`，**不需要**手写 `<dllname>.dll.json`；`api是否有权限` 恒返回 0，不能当判据。
+3. **`取框架QQ` 返回的是 JSON**（`{"QQlist":{"<uin>":{…}}}`），不是裸 QQ 号；取登录号优先用回调里的 `self_id`
+   或 OneBot `get_login_info`，把它降为兜底。
+4. **`code=3` 语义**：宿主/链路故障。插件侧应指数退避（建议退到 15 分钟）而不是 60 秒硬轮询 —— 在 3.1.9 上
+   高频重试正是把宿主数据接收线程反复堵死的原因。
+
 ## License
 
 GNU Lesser General Public License v3.0 (LGPL-3.0)
