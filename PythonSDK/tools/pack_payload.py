@@ -11,7 +11,7 @@ VERSION = 1
 EXCLUDE_DIRS = {"__pycache__", ".git", ".vs", ".idea", ".vscode", ".mypy_cache", ".pytest_cache"}
 EXCLUDE_SUFFIXES = {".pyc", ".pyo", ".pdb", ".lib", ".exp", ".obj", ".ilk"}
 EXCLUDE_NAMES = {"debug.log", "xlz_pyruntime.log", "Thumbs.db", ".DS_Store"}
-EXCLUDE_PREFIXES = (".xlz_pystate_", "_xlz_ret_")
+EXCLUDE_PREFIXES = (".xlz_pystate_", "_xlz_ret_", "_xlz_ev_")
 
 
 def is_excluded(rel: pathlib.PurePosixPath) -> bool:

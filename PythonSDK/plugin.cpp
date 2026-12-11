@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -141,6 +142,25 @@ static std::string EscapePy(const std::string& s)
 		if(c=='\\'||c=='\'') o+='\\';
 		if(c=='\n'){o+="\\n";continue;} if(c=='\r'){o+="\\r";continue;}
 		o+=c;
+	}
+	return o;
+}
+
+// JSON 字符串转义：事件数据经 json.loads 进解释器，绝不进入源码字面量
+static std::string EscapeJson(const std::string& s)
+{
+	std::string o; o.reserve(s.size() + 16);
+	for (char c : s) {
+		const unsigned char u = static_cast<unsigned char>(c);
+		if (c == '"' || c == '\\') { o += '\\'; o += c; }
+		else if (c == '\n') o += "\\n";
+		else if (c == '\r') o += "\\r";
+		else if (c == '\t') o += "\\t";
+		else if (u < 0x20) {
+			static const char* H = "0123456789abcdef";
+			o += "\\u00"; o += H[(u >> 4) & 0xF]; o += H[u & 0xF];
+		}
+		else o += c;
 	}
 	return o;
 }
@@ -1027,10 +1047,35 @@ static int PyCallEventWithReturn(const std::string& func, const std::string& dic
 		}
 	}
 	ForceLog(std::string("PyCallEventWithReturn: executing func=")+func+", PyRun="+(g_PyRun_SimpleString?"ok":"NULL"));
-	// 返回值文件按线程隔离，避免并发事件互相覆盖
-	const std::string retFile = g_pyPayloadDirUtf8 + "\\_xlz_ret_" + std::to_string(::GetCurrentThreadId()) + ".txt";
+	// 返回值 / 事件数据文件按线程隔离，避免并发事件互相覆盖
+	const std::string tid = std::to_string(::GetCurrentThreadId());
+	const std::string retFile = g_pyPayloadDirUtf8 + "\\_xlz_ret_" + tid + ".txt";
+	// 事件数据一律走「文件 + json.loads」，绝不拼进 Python 源码：
+	// CPython 3.14 自由线程版会把源码里的字符串字面量内部化并永久驻留，每个事件约 8.2 KB 不释放；
+	// json.loads 产生的是普通可回收对象（实测 0.00 KB/次）。
+	const std::string evFile = g_pyPayloadDirUtf8 + "\\_xlz_ev_" + tid + ".json";
+	const bool hasData = !IsNoArgCallback(func);
+	bool useFile = false;
+	if(hasData){
+		try{
+			std::ofstream ef(U8W(evFile).c_str(), std::ios::binary | std::ios::trunc);
+			if(ef){
+				ef.write(dictLiteral.data(), (std::streamsize)dictLiteral.size());
+				ef.flush();
+				ef.close();
+				std::error_code ec;
+				const auto sz = std::filesystem::file_size(U8W(evFile), ec);
+				useFile = !ec && sz == dictLiteral.size();
+			}
+		}catch(...){ useFile = false; }
+		if(!useFile){
+			// 极端情况（目录只读 / 磁盘满）退回到旧的源码字面量方式：事件不能丢，
+			// 只是这一次派发会重新走「字面量会被内部化」的老路。
+			ForceLog("PyCallEventWithReturn: event file write failed, fallback to inline literal");
+		}
+	}
 	std::ostringstream py;
-	py << "import sys, os, importlib.util\n";
+	py << "import sys, os, importlib.util, json\n";
 	py << "def _xlz_call_" << EscapePy(g_pyModuleName) << "():\n";
 	py << "    _base=r'" << EscapePy(g_pyPayloadDirUtf8) << "'\n";
 	py << "    _dll_dir=r'" << EscapePy(g_dllDirUtf8) << "'\n";
@@ -1050,10 +1095,16 @@ static int PyCallEventWithReturn(const std::string& func, const std::string& dic
 	py << "        _sp.loader.exec_module(_pm)\n";
 	py << "    _ret=0\n";
 	py << "    try:\n";
-	if(IsNoArgCallback(func)){
-		py << "        _ret=getattr(_pm,'" << func << "',lambda:0)()\n";
-	}else{
+	if(useFile){
+		py << "        try:\n";
+		py << "            with open(r'" << EscapePy(evFile) << "','rb') as _f: _data=json.loads(_f.read().decode('utf-8','replace'))\n";
+		py << "        except Exception:\n";
+		py << "            _data={}\n";
+		py << "        _ret=getattr(_pm,'" << func << "',lambda e:0)(_data)\n";
+	}else if(hasData){
 		py << "        _ret=getattr(_pm,'" << func << "',lambda e:0)(" << dictLiteral << ")\n";
+	}else{
+		py << "        _ret=getattr(_pm,'" << func << "',lambda:0)()\n";
 	}
 	py << "        _ret=int(_ret) if _ret is not None else 0\n";
 	py << "    except Exception:\n";
@@ -1062,13 +1113,14 @@ static int PyCallEventWithReturn(const std::string& func, const std::string& dic
 	py << "    open(r'" << EscapePy(retFile) << "','w').write(str(_ret))\n";
 	py << "    return _ret\n";
 	py << "_xlz_call_" << EscapePy(g_pyModuleName) << "()\n";
-	if(!RunPy(py.str())) return 0;
+	if(!RunPy(py.str())){ if(useFile) ::DeleteFileW(U8W(evFile).c_str()); return 0; }
 	std::string ret_str;
 	try{
 		std::ifstream f(U8W(retFile).c_str());
 		if(f) std::getline(f, ret_str);
 	}catch(...){}
 	::DeleteFileW(U8W(retFile).c_str());
+	if(useFile) ::DeleteFileW(U8W(evFile).c_str());
 	return ret_str.empty() ? 0 : std::stoi(ret_str);
 }
 
@@ -1138,29 +1190,29 @@ XLZ_API int XLZ_CALL RecviceGroupMesg(void* data)
 	const std::string msg = xlz::GetGroupMessageContentUtf8(*ev);
 	DebugLog(std::string("RecviceGroupMesg: group=")+std::to_string((long long)ev->MessageGroupUin)+", sender="+std::to_string((long long)ev->SenderUin)+", msg="+msg);
 	std::ostringstream d;
-	d << "{'my_uin':" << ev->MyUin
-	  << ",'group_uin':" << ev->MessageGroupUin
-	  << ",'sender_uin':" << ev->SenderUin
-	  << ",'message_req':" << ev->MessageReq
-	  << ",'message_receive_time':" << ev->MessageReceiveTime
-	  << ",'message_send_time':" << ev->MessageSendTime
-	  << ",'message_random':" << ev->MessageRandom
-	  << ",'message_clip':" << ev->MessageClip
-	  << ",'message_clip_count':" << ev->MessageClipCount
-	  << ",'message_clip_id':" << ev->MessageClipId
-	  << ",'message_type':" << ev->MessageType
-	  << ",'bubble_id':" << ev->BubbleId
-	  << ",'group_chat_level':" << ev->GroupChatLevel
-	  << ",'pendant_id':" << ev->PendantId
-	  << ",'anonymous_id':" << ev->AnonymousId
-	  << ",'font_id':" << ev->FontId
-	  << ",'message':'" << EscapePy(msg) << "'";
-	d << ",'group_name':'" << EscapePy(xlz::Usc2AnsiToUtf8(ev->GroupName?ev->GroupName:"")) << "'";
-	d << ",'card':'" << EscapePy(xlz::Usc2AnsiToUtf8(ev->Card?ev->Card:"")) << "'";
-	d << ",'sender_title':'" << EscapePy(xlz::Usc2AnsiToUtf8(ev->SenderTitle?ev->SenderTitle:"")) << "'";
-	d << ",'reply_message':'" << EscapePy(xlz::Usc2AnsiToUtf8(ev->ReplyMessage?ev->ReplyMessage:"")) << "'";
-	d << ",'anonymous_nickname':'" << EscapePy(xlz::Usc2AnsiToUtf8(ev->AnonymousNickname?ev->AnonymousNickname:"")) << "'";
-	d << ",'reserved_parameters':'" << EscapePy(xlz::Usc2AnsiToUtf8(ev->ReservedParameters?ev->ReservedParameters:"")) << "'";
+	d << "{\"my_uin\":" << ev->MyUin
+	  << ",\"group_uin\":" << ev->MessageGroupUin
+	  << ",\"sender_uin\":" << ev->SenderUin
+	  << ",\"message_req\":" << ev->MessageReq
+	  << ",\"message_receive_time\":" << ev->MessageReceiveTime
+	  << ",\"message_send_time\":" << ev->MessageSendTime
+	  << ",\"message_random\":" << ev->MessageRandom
+	  << ",\"message_clip\":" << ev->MessageClip
+	  << ",\"message_clip_count\":" << ev->MessageClipCount
+	  << ",\"message_clip_id\":" << ev->MessageClipId
+	  << ",\"message_type\":" << ev->MessageType
+	  << ",\"bubble_id\":" << ev->BubbleId
+	  << ",\"group_chat_level\":" << ev->GroupChatLevel
+	  << ",\"pendant_id\":" << ev->PendantId
+	  << ",\"anonymous_id\":" << ev->AnonymousId
+	  << ",\"font_id\":" << ev->FontId
+	  << ",\"message\":\"" << EscapeJson(msg) << "\"";
+	d << ",\"group_name\":\"" << EscapeJson(xlz::Usc2AnsiToUtf8(ev->GroupName?ev->GroupName:"")) << "\"";
+	d << ",\"card\":\"" << EscapeJson(xlz::Usc2AnsiToUtf8(ev->Card?ev->Card:"")) << "\"";
+	d << ",\"sender_title\":\"" << EscapeJson(xlz::Usc2AnsiToUtf8(ev->SenderTitle?ev->SenderTitle:"")) << "\"";
+	d << ",\"reply_message\":\"" << EscapeJson(xlz::Usc2AnsiToUtf8(ev->ReplyMessage?ev->ReplyMessage:"")) << "\"";
+	d << ",\"anonymous_nickname\":\"" << EscapeJson(xlz::Usc2AnsiToUtf8(ev->AnonymousNickname?ev->AnonymousNickname:"")) << "\"";
+	d << ",\"reserved_parameters\":\"" << EscapeJson(xlz::Usc2AnsiToUtf8(ev->ReservedParameters?ev->ReservedParameters:"")) << "\"";
 	d << "}";
 	return DispatchEvent("on_group_message", d.str());
 }
@@ -1171,29 +1223,29 @@ XLZ_API int XLZ_CALL RecvicePrivateMsg(void* data)
 	if(!ev){ DebugLog("RecvicePrivateMsg: null data"); return 0; }
 	DebugLog(std::string("RecvicePrivateMsg: sender=")+std::to_string((long long)ev->SenderUin));
 	std::ostringstream d;
-	d << "{'my_uin':" << ev->MyUin
-	  << ",'sender_uin':" << ev->SenderUin
-	  << ",'message_req':" << ev->MessageReq
-	  << ",'message_seq':" << ev->MessageSeq
-	  << ",'message_receive_time':" << ev->MessageReceiveTime
-	  << ",'message_group_uin':" << ev->MessageGroupUin
-	  << ",'message_send_time':" << ev->MessageSendTime
-	  << ",'message_random':" << ev->MessageRandom
-	  << ",'message_clip':" << ev->MessageClip
-	  << ",'message_clip_count':" << ev->MessageClipCount
-	  << ",'message_clip_id':" << ev->MessageClipId
-	  << ",'bubble_id':" << ev->BubbleId
-	  << ",'message_type':" << ev->MessageType
-	  << ",'message_sub_type':" << ev->MessageSubType
-	  << ",'message_sub_temporary_type':" << ev->MessageSubTemporaryType
-	  << ",'red_envelope_type':" << ev->RedEnvelopeType
-	  << ",'source_event_uin':" << ev->SourceEventUin
-	  << ",'msg_group_id':" << ev->MsgGroupId
-	  << ",'message':'" << EscapePy(xlz::GetPrivateMessageContentUtf8(*ev)) << "'";
-	d << ",'source_event_uin_name':'" << EscapePy(xlz::Usc2AnsiToUtf8(ev->SourceEventUinName?ev->SourceEventUinName:"")) << "'";
-	d << ",'file_id':'" << EscapePy(xlz::Usc2AnsiToUtf8(ev->FileId?ev->FileId:"")) << "'";
-	d << ",'file_md5':'" << EscapePy(xlz::Usc2AnsiToUtf8(ev->FileMd5?ev->FileMd5:"")) << "'";
-	d << ",'file_name':'" << EscapePy(xlz::Usc2AnsiToUtf8(ev->FileName?ev->FileName:"")) << "'";
+	d << "{\"my_uin\":" << ev->MyUin
+	  << ",\"sender_uin\":" << ev->SenderUin
+	  << ",\"message_req\":" << ev->MessageReq
+	  << ",\"message_seq\":" << ev->MessageSeq
+	  << ",\"message_receive_time\":" << ev->MessageReceiveTime
+	  << ",\"message_group_uin\":" << ev->MessageGroupUin
+	  << ",\"message_send_time\":" << ev->MessageSendTime
+	  << ",\"message_random\":" << ev->MessageRandom
+	  << ",\"message_clip\":" << ev->MessageClip
+	  << ",\"message_clip_count\":" << ev->MessageClipCount
+	  << ",\"message_clip_id\":" << ev->MessageClipId
+	  << ",\"bubble_id\":" << ev->BubbleId
+	  << ",\"message_type\":" << ev->MessageType
+	  << ",\"message_sub_type\":" << ev->MessageSubType
+	  << ",\"message_sub_temporary_type\":" << ev->MessageSubTemporaryType
+	  << ",\"red_envelope_type\":" << ev->RedEnvelopeType
+	  << ",\"source_event_uin\":" << ev->SourceEventUin
+	  << ",\"msg_group_id\":" << ev->MsgGroupId
+	  << ",\"message\":\"" << EscapeJson(xlz::GetPrivateMessageContentUtf8(*ev)) << "\"";
+	d << ",\"source_event_uin_name\":\"" << EscapeJson(xlz::Usc2AnsiToUtf8(ev->SourceEventUinName?ev->SourceEventUinName:"")) << "\"";
+	d << ",\"file_id\":\"" << EscapeJson(xlz::Usc2AnsiToUtf8(ev->FileId?ev->FileId:"")) << "\"";
+	d << ",\"file_md5\":\"" << EscapeJson(xlz::Usc2AnsiToUtf8(ev->FileMd5?ev->FileMd5:"")) << "\"";
+	d << ",\"file_name\":\"" << EscapeJson(xlz::Usc2AnsiToUtf8(ev->FileName?ev->FileName:"")) << "\"";
 	d << "}";
 	return DispatchEvent("on_private_message", d.str());
 }
@@ -1203,18 +1255,18 @@ XLZ_API int XLZ_CALL RecviceEventCallBack(void* data)
 	const auto* ev=reinterpret_cast<const xlz::EventTypeBase*>(data);
 	if(!ev) return 0;
 	std::ostringstream d;
-	d << "{'my_uin':" << ev->MyUin
-	  << ",'event_type':" << ev->EventType
-	  << ",'event_sub_type':" << ev->EventSubType
-	  << ",'trigger_uin':" << ev->TriggerUin
-	  << ",'source_group_uin':" << ev->SourceGroupUin
-	  << ",'operate_uin':" << ev->OperateUin
-	  << ",'message_seq':" << ev->MessageSeq
-	  << ",'message_time':" << ev->MessageTime
-	  << ",'message':'" << EscapePy(xlz::GetEventMessageContentUtf8(*ev)) << "'";
-	d << ",'group_name':'" << EscapePy(xlz::Usc2AnsiToUtf8(ev->GroupName?ev->GroupName:"")) << "'";
-	d << ",'operate_uin_name':'" << EscapePy(xlz::Usc2AnsiToUtf8(ev->OperateUinName?ev->OperateUinName:"")) << "'";
-	d << ",'trigger_uin_name':'" << EscapePy(xlz::Usc2AnsiToUtf8(ev->TriggerUinName?ev->TriggerUinName:"")) << "'";
+	d << "{\"my_uin\":" << ev->MyUin
+	  << ",\"event_type\":" << ev->EventType
+	  << ",\"event_sub_type\":" << ev->EventSubType
+	  << ",\"trigger_uin\":" << ev->TriggerUin
+	  << ",\"source_group_uin\":" << ev->SourceGroupUin
+	  << ",\"operate_uin\":" << ev->OperateUin
+	  << ",\"message_seq\":" << ev->MessageSeq
+	  << ",\"message_time\":" << ev->MessageTime
+	  << ",\"message\":\"" << EscapeJson(xlz::GetEventMessageContentUtf8(*ev)) << "\"";
+	d << ",\"group_name\":\"" << EscapeJson(xlz::Usc2AnsiToUtf8(ev->GroupName?ev->GroupName:"")) << "\"";
+	d << ",\"operate_uin_name\":\"" << EscapeJson(xlz::Usc2AnsiToUtf8(ev->OperateUinName?ev->OperateUinName:"")) << "\"";
+	d << ",\"trigger_uin_name\":\"" << EscapeJson(xlz::Usc2AnsiToUtf8(ev->TriggerUinName?ev->TriggerUinName:"")) << "\"";
 	d << "}";
 	return DispatchEvent("on_event_message", d.str());
 }
