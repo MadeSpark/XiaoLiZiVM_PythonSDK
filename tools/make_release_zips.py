@@ -54,17 +54,24 @@ def sha256(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
-def zip_dir(src, dst):
+def info_for(name, stamp):
+    zi = zipfile.ZipInfo(name, date_time=stamp)
+    zi.compress_type = zipfile.ZIP_DEFLATED
+    zi.external_attr = 0o644 << 16
+    return zi
+
+
+def zip_dir(src, dst, stamp):
     files = sorted(p for p in src.rglob("*") if p.is_file())
     raw = 0
     with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for p in files:
-            zf.write(p, p.relative_to(src).as_posix())
+            zf.writestr(info_for(p.relative_to(src).as_posix(), stamp), p.read_bytes())
             raw += p.stat().st_size
     return len(files), raw
 
 
-def zip_source(dst):
+def zip_source(dst, stamp):
     blob = subprocess.run(["git", "-C", str(ROOT), "archive", "--format=zip", "HEAD"],
                           capture_output=True, check=True).stdout
     src = zipfile.ZipFile(io.BytesIO(blob))
@@ -80,7 +87,7 @@ def zip_source(dst):
                 dropped += 1
                 dropped_bytes += info.file_size
                 continue
-            zf.writestr(name, src.read(name))
+            zf.writestr(info_for(name, stamp), src.read(name))
             kept += 1
     return kept, dropped, dropped_bytes
 
@@ -102,10 +109,14 @@ def main():
     if str(shell.stat().st_size) not in readme:
         raise SystemExit("Releases/README.md 与空壳大小不一致，先跑 rebuild_all.py --releases-only")
 
+    # 固定条目时间戳，保证同样的内容 + 同样的日期 → 同样的字节（manifest 的 sha256 才有意义）
+    y, m, d = (int(x) for x in args.date.split("-"))
+    stamp = (y, m, d, 0, 0, 0)
+
     rel_zip = out / ("XiaoLiZiVM_PythonSDK_Releases_" + args.date + ".zip")
     src_zip = out / ("XiaoLiZiVM_PythonSDK_source_" + args.date + ".zip")
-    rel_count, rel_raw = zip_dir(RELEASES, rel_zip)
-    kept, dropped, dropped_bytes = zip_source(src_zip)
+    rel_count, rel_raw = zip_dir(RELEASES, rel_zip, stamp)
+    kept, dropped, dropped_bytes = zip_source(src_zip, stamp)
 
     with zipfile.ZipFile(src_zip) as zf:
         bad = [n for n in zf.namelist() if is_dep(n)]
