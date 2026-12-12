@@ -889,6 +889,17 @@ ctypes 一律翻译成同一句话 —— 光看日志无法区分。所以这�
 4. **`code=3` 语义**：宿主/链路故障。插件侧应指数退避（建议退到 15 分钟）而不是 60 秒硬轮询 —— 在 3.1.9 上
    高频重试正是把宿主数据接收线程反复堵死的原因。
 
+## 打包发行版
+
+发行版**只放两个 zip**：作者成品包 + 源码包；源码包**不带第三方依赖**（Pillow 的 `PIL/`、`*.dist-info/`
+由用户按上文「依赖安装」自行下载）。格式、自检清单和已经踩过的坑见
+[「发行版规范」](docs/发行版规范.md)，一条命令生成：
+
+```bat
+python tools\rebuild_all.py --releases-only
+python tools\make_release_zips.py --date 2026-12-12 --out ..\..\发布包\py-v2.2
+```
+
 ## License
 
 GNU Lesser General Public License v3.0 (LGPL-3.0)
